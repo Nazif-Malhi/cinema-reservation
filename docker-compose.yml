@@ -36,7 +36,11 @@ services:
       sh -c "npx prisma migrate deploy && node src/index.js"
 
   client:
-    build: ./client
+    build:
+      context: ./client
+      args:
+        VITE_GRAPHQL_URL: /graphql
+        VITE_GRAPHQL_WS_URL: ws://localhost:5173/graphql
     ports:
       - "5173:80"
     depends_on:

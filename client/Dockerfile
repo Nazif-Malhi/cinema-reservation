@@ -1,4 +1,8 @@
 FROM node:20-alpine AS builder
+ARG VITE_GRAPHQL_URL
+ARG VITE_GRAPHQL_WS_URL
+ENV VITE_GRAPHQL_URL=${VITE_GRAPHQL_URL:-/graphql}
+ENV VITE_GRAPHQL_WS_URL=${VITE_GRAPHQL_WS_URL:-wss://localhost/graphql}
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci
