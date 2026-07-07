@@ -1,0 +1,65 @@
+model Show {
+  id          String        @id @default(uuid()) @db.Uuid
+  movieTitle  String
+  startTime   DateTime
+  seats       Seat[]
+  reservations Reservation[]
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  @@map("shows")
+}
+
+model Seat {
+  id           String           @id @default(uuid()) @db.Uuid
+  showId       String           @db.Uuid
+  show         Show             @relation(fields: [showId], references: [id])
+  row          String
+  number       Int
+  version      Int              @default(0)
+  status       SeatStatus       @default(AVAILABLE)
+  reservations SeatReservation[]
+  createdAt    DateTime         @default(now())
+  updatedAt    DateTime         @updatedAt
+
+  @@unique([showId, row, number])
+  @@map("seats")
+}
+
+enum SeatStatus {
+  AVAILABLE
+  RESERVED
+}
+
+model Reservation {
+  id        String             @id @default(uuid()) @db.Uuid
+  showId    String             @db.Uuid
+  show      Show               @relation(fields: [showId], references: [id])
+  userId    String             @db.Uuid
+  user      User               @relation(fields: [userId], references: [id])
+  status    ReservationStatus  @default(CONFIRMED)
+  seats     SeatReservation[]
+  expiresAt DateTime?
+  createdAt DateTime           @default(now())
+  updatedAt DateTime           @updatedAt
+
+  @@index([userId])
+  @@index([showId])
+  @@map("reservations")
+}
+
+model SeatReservation {
+  seatId        String      @db.Uuid
+  seat          Seat        @relation(fields: [seatId], references: [id])
+  reservationId String      @db.Uuid
+  reservation   Reservation @relation(fields: [reservationId], references: [id])
+
+  @@id([seatId, reservationId])
+  @@map("seat_reservations")
+}
+
+enum ReservationStatus {
+  CONFIRMED
+  CANCELLED
+  EXPIRED
+}
