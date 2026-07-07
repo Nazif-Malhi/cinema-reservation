@@ -9,6 +9,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
 import { Loader2, Film, Users } from "lucide-react";
+import type { ApolloError } from "@apollo/client";
 
 interface Seat {
   id: string;
@@ -42,23 +43,47 @@ export default function CinemaPage() {
     skip: !firstShowId,
   });
 
-  // Initialize seats from query (initial load only)
+  // Initialize seats from query ONCE (never overwrite subscription updates)
+  const initializedRef = useRef(false);
   useEffect(() => {
-    if (showData?.show?.data?.seats) {
+    if (showData?.show?.data?.seats && !initializedRef.current) {
       setSeats(showData.show.data.seats);
+      initializedRef.current = true;
     }
   }, [showData]);
 
+  // Snapshot for optimistic rollback
+  const seatsSnapshotRef = useRef<Seat[] | null>(null);
+  const optimisticSeatIdsRef = useRef<Set<string>>(new Set());
+
   const [reserveSeats, { loading: reserving }] = useMutation(RESERVE_SEATS_MUTATION, {
     onCompleted: (data) => {
+      optimisticSeatIdsRef.current = new Set();
       if (data.reserveSeats.status) {
-        toast.success(data.reserveSeats.message);
+        const expiresAt = data.reserveSeats.data?.expiresAt;
+        const msg = expiresAt
+          ? `${data.reserveSeats.message} (expires ${new Date(expiresAt).toLocaleTimeString()})`
+          : data.reserveSeats.message;
+        toast.success(msg);
         setSelectedSeats(new Set());
       } else {
         toast.error(data.reserveSeats.message);
+        // Rollback on business-logic failure (e.g. seat already taken)
+        if (seatsSnapshotRef.current) {
+          setSeats(seatsSnapshotRef.current);
+          seatsSnapshotRef.current = null;
+        }
       }
     },
-    onError: (error) => toast.error(error.message),
+    onError: (error: ApolloError) => {
+      optimisticSeatIdsRef.current = new Set();
+      toast.error(error.message);
+      // Rollback on network/API error
+      if (seatsSnapshotRef.current) {
+        setSeats(seatsSnapshotRef.current);
+        seatsSnapshotRef.current = null;
+      }
+    },
   });
 
   const [runSimulation, { loading: simulationLoading }] = useMutation(RUN_SIMULATION_MUTATION, {
@@ -83,22 +108,17 @@ export default function CinemaPage() {
     resetShow({ variables: { showId: firstShowId } });
   }, [firstShowId, resetShow]);
 
-  // Track if query loaded seats already (prevent subscription from overwriting on refresh)
-  const loadedRef = useRef(false);
-  useEffect(() => {
-    if (seats.length > 0) loadedRef.current = true;
-  }, [seats]);
-
   // Real-time updates via WebSocket — NO HTTP refetch
   useSubscription(SEAT_UPDATES_SUBSCRIPTION, {
     variables: { showId: firstShowId },
     skip: !firstShowId,
     onData: ({ data: result }) => {
       const updatedSeats = result.data?.seatUpdates?.seats;
-      if (updatedSeats && loadedRef.current) {
+      if (updatedSeats) {
         setSeats(updatedSeats);
       }
     },
+    onError: (error) => console.error("❌ Subscription error:", error),
   });
 
   const toggleSeat = useCallback((seatId: string, status: string) => {
@@ -116,18 +136,35 @@ export default function CinemaPage() {
       toast.error("Select at least one seat");
       return;
     }
+
+    const seatIds = Array.from(selectedSeats);
+
+    // Snapshot for rollback
+    seatsSnapshotRef.current = seats;
+    optimisticSeatIdsRef.current = new Set(seatIds);
+
+    // Optimistic update — mark selected seats as RESERVED immediately
+    setSeats((prev) =>
+      prev.map((s) =>
+        seatIds.includes(s.id) ? { ...s, status: "RESERVED" as const } : s,
+      ),
+    );
+    setSelectedSeats(new Set());
+
     reserveSeats({
-      variables: { showId: firstShowId, seatIds: Array.from(selectedSeats) },
+      variables: { showId: firstShowId, seatIds },
     });
-  }, [selectedSeats, firstShowId, reserveSeats]);
+  }, [selectedSeats, firstShowId, reserveSeats, seats]);
+
+  const [simulateThirdParty, setSimulateThirdParty] = useState(false);
 
   const handleSimulation = useCallback(() => {
     runSimulation({
       variables: {
-        input: { userCount: 100, seatsPerRequest: 2, requestsFromThirdParty: false },
+        input: { userCount: 100, seatsPerRequest: 2, requestsFromThirdParty: simulateThirdParty },
       },
     });
-  }, [runSimulation]);
+  }, [runSimulation, simulateThirdParty]);
 
   if (showsLoading || showLoading) {
     return (
@@ -236,6 +273,15 @@ export default function CinemaPage() {
                 Simulate 100 concurrent users reserving seats to test the system's
                 concurrency guarantees.
               </p>
+              <label className="flex items-center gap-2 text-sm mb-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={simulateThirdParty}
+                  onChange={(e) => setSimulateThirdParty(e.target.checked)}
+                  className="accent-destructive"
+                />
+                Route via third-party API
+              </label>
               <Button
                 variant="destructive"
                 className="w-full"

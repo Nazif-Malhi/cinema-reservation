@@ -11,6 +11,13 @@ router.post('/concurrent-reservations', async (req, res) => {
   try {
     const { userCount = 100, seatsPerRequest = 2, useThirdParty = false } = req.body;
 
+    if (useThirdParty) {
+      const apiKey = process.env.THIRD_PARTY_API_KEY;
+      if (!apiKey) {
+        return res.status(500).json({ success: false, message: 'THIRD_PARTY_API_KEY not configured' });
+      }
+    }
+
     const show = await prisma.show.findFirst({
       include: { seats: { where: { status: 'AVAILABLE' } } },
     });
@@ -22,8 +29,11 @@ router.post('/concurrent-reservations', async (req, res) => {
       });
     }
 
-    const users = await prisma.user.findMany({ take: userCount });
-    if (users.length === 0) {
+    const users = useThirdParty
+      ? [await prisma.user.findFirst()]
+      : await prisma.user.findMany({ take: userCount });
+
+    if (!users || users.length === 0 || (useThirdParty && !users[0])) {
       return res.status(400).json({
         success: false,
         message: 'No users found. Ensure seeding has run.',
@@ -52,7 +62,11 @@ router.post('/concurrent-reservations', async (req, res) => {
       }
     };
 
-    await Promise.all(users.map((u) => runRequest(u.id)));
+    const userIds = useThirdParty
+      ? Array.from({ length: userCount }, () => users[0].id)
+      : users.map((u) => u.id);
+
+    await Promise.all(userIds.map((uid) => runRequest(uid)));
 
     const uniqueReservedSeats = await prisma.seat.count({
       where: { showId: show.id, status: 'RESERVED' },

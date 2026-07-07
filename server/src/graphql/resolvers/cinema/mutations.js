@@ -25,12 +25,10 @@ export const cinemaMutations = {
       return apiResponse.error('Invalid API key');
     }
 
-    const systemUser = await prisma.user.findFirst({
-      where: { role: 'SYSADMIN' },
-    });
+    const systemUser = await prisma.user.findFirst();
 
     if (!systemUser) {
-      return apiResponse.error('System user not configured for third-party booking');
+      return apiResponse.error('No users in the system');
     }
 
     const result = await reservationService.reserveSeats(showId, seatIds, systemUser.id);
@@ -45,6 +43,13 @@ export const cinemaMutations = {
     const seatsPerRequest = input?.seatsPerRequest || 2;
     const useThirdParty = input?.requestsFromThirdParty || false;
 
+    if (useThirdParty) {
+      const apiKey = process.env.THIRD_PARTY_API_KEY;
+      if (!apiKey) {
+        return apiResponse.error('THIRD_PARTY_API_KEY not configured');
+      }
+    }
+
     const show = await prisma.show.findFirst({
       include: { seats: { where: { status: 'AVAILABLE' } } },
     });
@@ -53,8 +58,11 @@ export const cinemaMutations = {
       return apiResponse.error('No show or available seats found. Run seeding first.');
     }
 
-    const users = await prisma.user.findMany({ take: userCount });
-    if (users.length === 0) {
+    const users = useThirdParty
+      ? [await prisma.user.findFirst()]  // all requests go through the same user
+      : await prisma.user.findMany({ take: userCount });
+
+    if (!users || users.length === 0 || (useThirdParty && !users[0])) {
       return apiResponse.error('No users found to run simulation');
     }
 
@@ -83,7 +91,13 @@ export const cinemaMutations = {
       }
     };
 
-    await Promise.all(users.map((u) => runRequest(u.id)));
+    // For third-party: fire userCount concurrent requests all using the system user
+    // For regular: fire one request per real user
+    const userIds = useThirdParty
+      ? Array.from({ length: userCount }, () => users[0].id)
+      : users.map((u) => u.id);
+
+    await Promise.all(userIds.map((uid) => runRequest(uid)));
 
     const duration = `${Date.now() - startTime}ms`;
 

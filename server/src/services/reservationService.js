@@ -21,40 +21,43 @@ export class ReservationService {
 
   async reserveSeats(showId, seatIds, userId) {
     const errors = [];
-    const schema = process.env.DATABASE_SCHEMA || 'dev';
+
+    if (!seatIds || seatIds.length === 0) {
+      return { success: false, reservation: null, errors: ['No seat IDs provided'] };
+    }
 
     try {
       const result = await prisma.$transaction(async (tx) => {
-        // 1. Lock seat rows with FOR UPDATE to prevent concurrent reservations
-        const idList = seatIds.map((id) => `'${id}'::uuid`).join(', ');
-        const seats = await tx.$queryRawUnsafe(
-          `SELECT id, version, status, "row", number FROM "${schema}"."seats"
-           WHERE "showId" = $1 AND id IN (${idList})
-           ORDER BY "row", number
-           FOR UPDATE`,
-          showId,
-        );
+        // 1. Atomically claim available seats — only updates rows where status is AVAILABLE
+        const updateResult = await tx.seat.updateMany({
+          where: { id: { in: seatIds }, showId, status: 'AVAILABLE' },
+          data: {
+            status: 'RESERVED',
+            version: { increment: 1 },
+          },
+        });
 
-        if (!seats || seats.length === 0) {
-          throw new Error('No seats found');
-        }
-
-        // 2. Check for already reserved seats
-        const unavailableSeats = seats.filter(
-          (s) => s.status !== 'AVAILABLE',
-        );
-        if (unavailableSeats.length > 0) {
+        if (updateResult.count !== seatIds.length) {
+          const unavailableCount = seatIds.length - updateResult.count;
           throw new Error(
-            `Seats already reserved: ${unavailableSeats.map((s) => `${s.row}${s.number}`).join(', ')}`,
+            `${unavailableCount} seat(s) already reserved`,
           );
         }
 
+        // 2. Get the claimed seats for the response
+        const seats = await tx.seat.findMany({
+          where: { id: { in: seatIds } },
+          orderBy: [{ row: 'asc' }, { number: 'asc' }],
+        });
+
         // 3. Create reservation
+        const expiresInMinutes = parseInt(process.env.RESERVATION_EXPIRY_MINUTES || '5', 10);
         const reservation = await tx.reservation.create({
           data: {
             showId,
             userId,
             status: 'CONFIRMED',
+            expiresAt: new Date(Date.now() + expiresInMinutes * 60 * 1000),
             seats: {
               create: seats.map((s) => ({
                 seatId: s.id,
@@ -70,16 +73,10 @@ export class ReservationService {
           },
         });
 
-        // 4. Update seat statuses
-        await tx.seat.updateMany({
-          where: { id: { in: seatIds } },
-          data: {
-            status: 'RESERVED',
-            version: { increment: 1 },
-          },
-        });
-
         return reservation;
+      }, {
+        maxWait: 10000,
+        timeout: 15000,
       });
 
       // 5. Publish real-time update
@@ -135,6 +132,45 @@ export class ReservationService {
       logger.error(`Cancellation failed: ${error.message}`);
       return { success: false, errors: [error.message] };
     }
+  }
+
+  async releaseExpiredReservations() {
+    const cutoff = new Date();
+    const expired = await prisma.reservation.findMany({
+      where: { status: 'CONFIRMED', expiresAt: { lte: cutoff } },
+      include: { seats: true },
+    });
+
+    if (expired.length === 0) return { released: 0 };
+
+    const showIds = [...new Set(expired.map((r) => r.showId))];
+
+    for (const reservation of expired) {
+      try {
+        await prisma.$transaction(async (tx) => {
+          await tx.seatReservation.deleteMany({
+            where: { reservationId: reservation.id },
+          });
+          await tx.seat.updateMany({
+            where: { id: { in: reservation.seats.map((s) => s.seatId) } },
+            data: { status: 'AVAILABLE', version: { increment: 1 } },
+          });
+          await tx.reservation.update({
+            where: { id: reservation.id },
+            data: { status: 'EXPIRED' },
+          });
+        });
+      } catch (error) {
+        logger.error(`Failed to expire reservation ${reservation.id}: ${error.message}`);
+      }
+    }
+
+    for (const showId of showIds) {
+      await this.publishSeatUpdates(showId);
+    }
+
+    logger.info(`Released ${expired.length} expired reservations`);
+    return { released: expired.length };
   }
 
   async publishSeatUpdates(showId) {

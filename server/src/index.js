@@ -19,6 +19,7 @@ import fs from 'fs';
 import graphqlUploadExpress from 'graphql-upload/graphqlUploadExpress.mjs';
 
 import appSeeding from './seeding/appSeeding.js';
+import { startExpirationService, stopExpirationService } from './services/expirationService.js';
 
 process.on('uncaughtException', (err) => {
     logger.error('UNCAUGHT EXCEPTION:', err);
@@ -66,16 +67,20 @@ async function startServer() {
 
                 const accessToken = extractTokenFromHeader(authorization);
 
-                const result = await authenticateUser({ accessToken, refreshToken, isWebSocket: true });
-
-                return {
-                    user: result.user,
-                    authenticated: !!result.user,
-                    newAccessToken: result.newAccessToken,
-                    newRefreshToken: result.newRefreshToken,
-                    tokenRefreshed: !!result.newAccessToken,
-                    prisma
-                };
+                try {
+                    const result = await authenticateUser({ accessToken, refreshToken, isWebSocket: true });
+                    return {
+                        user: result.user,
+                        authenticated: !!result.user,
+                        newAccessToken: result.newAccessToken,
+                        newRefreshToken: result.newRefreshToken,
+                        tokenRefreshed: !!result.newAccessToken,
+                        prisma
+                    };
+                } catch (authError) {
+                    logger.warn(`WS auth failed (subscriptions will still work): ${authError.message}`);
+                    return { user: null, authenticated: false, prisma };
+                }
             },
             onConnect: async (ctx) => {
                 logger.info('🔌 WebSocket client connected for subscriptions');
@@ -134,6 +139,7 @@ async function startServer() {
 
         async function gracefulShutdown() {
             logger.info('Shutting down Apollo Server v5...');
+            stopExpirationService();
             await serverCleanup.dispose();
             httpServer.close(() => {
                 logger.info('HTTP server shut down successfully');
@@ -156,7 +162,7 @@ await startServer()
         logger.info('Server started successfully');
         // await appSeeding.systemUser(); // Corrected to call the static method directly
         await appSeeding.allUsers();
-
+        startExpirationService();
     })
     .catch(error => {
         logger.error('Failed to start server:', error);

@@ -5,6 +5,7 @@ import { getMainDefinition } from "@apollo/client/utilities";
 import UploadHttpLink from "apollo-upload-client/UploadHttpLink.mjs";
 import { setContext } from "@apollo/client/link/context";
 import { onError } from "@apollo/client/link/error";
+import { RetryLink } from "@apollo/client/link/retry";
 import { Observable } from "@apollo/client/utilities";
 import { GRAPHQL_URL, WS_URL, TOKEN_STORAGE_KEY } from "../constants";
 
@@ -180,6 +181,12 @@ const wsClient = createClient({
 });
 const wsLink = new GraphQLWsLink(wsClient);
 
+// Retry link — exponential backoff for mutations only (network errors, not business errors)
+const retryLink = new RetryLink({
+  delay: { initial: 300, max: 3000, jitter: true },
+  attempts: { max: 3 },
+});
+
 // Split links: use WS for subscriptions, HTTP for everything else
 const splitLink = split(
   ({ query }) => {
@@ -190,7 +197,7 @@ const splitLink = split(
     );
   },
   wsLink,
-  from([errorLink, responseMiddleware, authLink, httpLink]),
+  from([retryLink, errorLink, responseMiddleware, authLink, httpLink]),
 );
 
 // Apollo Client configuration

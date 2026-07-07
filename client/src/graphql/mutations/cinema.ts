@@ -20,6 +20,7 @@ export const RESERVE_SEATS_MUTATION = gql`
           }
         }
         createdAt
+        expiresAt
       }
     }
   }

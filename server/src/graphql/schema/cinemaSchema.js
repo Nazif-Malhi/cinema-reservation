@@ -38,6 +38,7 @@ const cinemaSchema = `#graphql
     status: ReservationStatus!
     seats: [SeatReservation!]!
     createdAt: DateTime!
+    expiresAt: DateTime
   }
 
   type ReservationResult {
