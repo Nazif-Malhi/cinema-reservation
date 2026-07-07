@@ -1,100 +1,232 @@
-# Flow — Real-Time Cinema Seat Reservation System
+# Flow — Cinema Seat Reservation System
 
-A real-time cinema seat reservation system where multiple users can reserve seats for a movie showing. Designed for **correctness under high concurrency** and **horizontal scalability** across multiple server instances.
+Real-time cinema seat booking with concurrency correctness, horizontal scalability, and a third-party booking API.
 
-## Architecture Overview
+## Architecture
 
 ```
-┌─────────────┐     ┌─────────────┐     ┌─────────────┐
-│   Client    │────▶│  Load       │────▶│  Server A   │
-│  (React +   │     │  Balancer   │     │  (Node.js)  │──┐
-│  Apollo WS) │     │             │     │             │  │
-└─────────────┘     └─────────────┘     └─────────────┘  │
-                                                         │
-                     ┌─────────────┐                      │
-                     │  Server B   │──────────────────────┤
-                     │  (Node.js)  │                      │
-                     └─────────────┘                      │
-                                                         │
-                     ┌─────────────┐                      │
-                     │ PostgreSQL  │◀─────────────────────┘
-                     │  (FOR UPDATE│
-                     │   locking)  │
-                     └─────────────┘
+┌─────────────┐     ┌──────────────┐     ┌────────────┐
+│  React SPA  │────▶│  Apollo/Express  │────▶│ PostgreSQL │
+│  (Vite + TS)│     │  (Node.js)   │     │            │
+│             │◀────│  + WebSocket │◀────│            │
+└─────────────┘     └──────────────┘     └────────────┘
+       │                   │
+       │   GraphQL         │   REST /api/booking/*
+       │   (queries/       │   (third-party API)
+       │    mutations/     │
+       │    subscriptions) │
+       └───────────────────┘
 ```
 
-### Tech Stack
+- **Server**: Apollo Server 5 on Express 5, Prisma 7 + PostgreSQL, WebSocket subscriptions for real-time seat updates
+- **Client**: React 19 + Vite, Apollo Client 4 with RetryLink, optimistic UI
+- **Docker**: Three services — `postgres` (16-alpine), `server`, `client` (nginx)
 
-| Layer | Technology |
-|-------|-----------|
-| **Frontend** | React 19, TypeScript, Vite, Tailwind CSS v4, shadcn/ui |
-| **Backend** | Node.js, Express v5, Apollo Server v5 (GraphQL) |
-| **Real-time** | graphql-ws (WebSocket subscriptions over Apollo) |
-| **Database** | PostgreSQL via Prisma ORM v7 |
-| **Auth** | JWT (access + refresh tokens) |
-
-## Setup Instructions
+## Setup
 
 ### Prerequisites
 
 - Node.js >= 20
-- PostgreSQL >= 14
-- npm
+- PostgreSQL 16 (or Docker)
+- Docker (optional, for containerized setup)
 
-### Quick Start (without Docker)
+> **⚠️ Important:** Before running locally, edit `server/.env` and change `DATABASE_URL` to match your PostgreSQL credentials. The default uses password `dbpass` and database `db` — replace with your own values. The format is:
+> ```
+> postgresql://USER:PASSWORD@HOST:PORT/DATABASE
+> ```
+
+### Local Development (without Docker)
 
 ```bash
-# 1. Set up the database
-createdb reservation
-
-# 2. Configure environment
-cp server/.env.example server/.env
-# Edit server/.env — set DATABASE_URL with your PostgreSQL credentials
-
-# 3. Install and build server
+# 1. Clone and install server dependencies
 cd server
 npm install
+
+# 2. Set up environment — update DATABASE_URL with your PostgreSQL credentials
+#    Format: postgresql://USER:PASSWORD@HOST:PORT/DATABASE
+notepad .env
+
+# 3. Generate Prisma client and run migrations
 npx prisma generate
 npx prisma migrate deploy
-npm run dev    # Starts on :4000
 
-# 4. In a new terminal — install and run client
-cd client
+# 4. Seed the database
+npm start    # seeds on first run
+
+# 5. Run tests
+npm run test:win
+
+# 6. Start the server
+npm run dev
+
+# 7. In another terminal, install and start the client
+cd ../client
 npm install
-npm run dev    # Starts on :5173
+npm run dev
 ```
 
-The server seeds itself on startup with a demo show ("Inception", 50 seats) and test users.
+> **Note:** Docker Desktop must be running. On first build, images are downloaded and cached — subsequent builds are faster.
 
-### Quick Start (with Docker)
+### Docker
 
 ```bash
+# Build and start all services
 docker compose up --build
+
+# Run in detached mode
+docker compose up --build -d
+
+# Stop all services
+docker compose down
+
+# View logs
+docker compose logs -f
+
+# Reset database (delete volume)
+docker compose down -v && docker compose up --build
 ```
 
-- Client: http://localhost:5173
-- Server: http://localhost:4000
-- GraphQL playground: http://localhost:4000/graphql
+#### What's in each Docker file
 
-### Login Credentials (seeded)
+**`server/Dockerfile`**
+- Two-stage build from `node:20-alpine`
+- Stage 1: runs `npm ci`, generates Prisma client (`npx prisma generate`), copies all source
+- Stage 2: installs `tini` (init system) and `openssl` (required by Prisma), copies only `node_modules`, `generated/prisma/`, `src/`, `prisma/`, `prisma.config.ts`, and `package.json`
+- Entrypoint uses `tini` for proper signal handling and zombie reaping
+- Exposes port `4000`
 
-| Email | Password | Role |
-|-------|----------|------|
-| sysadmin@mail.com | 123 | SYSADMIN |
+**`client/Dockerfile`**
+- Two-stage build
+- Stage 1: accepts `VITE_GRAPHQL_URL` and `VITE_GRAPHQL_WS_URL` as build args (defaults to `/graphql` and `wss://localhost/graphql`), runs `npm ci` then `vite build`
+- Stage 2: serves the built `dist/` via `nginx:alpine` with a custom config
+- Exposes port `80`
 
-Register new users via the signup page or use the seeded accounts.
+**`client/nginx.conf`**
+- Serves static files from `/usr/share/nginx/html`
+- Proxies `/graphql` (with WebSocket upgrade support) to `server:4000/graphql`
+- Proxies `/api` to `server:4000/api`
+- SPA fallback: all other routes serve `index.html`
 
----
+**`docker-compose.yml`**
+- Three services:
 
-## Running the Concurrency Simulation
+| Service | Image | Port | Depends on |
+|---|---|---|---|
+| `postgres` | `postgres:16-alpine` | `5432` | — |
+| `server` | built from `./server` | `4000` | `postgres` (healthy) |
+| `client` | built from `./client` | `5173` → nginx `80` | `server` |
 
-Three ways to run the 100-user concurrency simulation:
+- PostgreSQL has a health check via `pg_isready`; the server waits for it before starting
+- Server runs `npx prisma migrate deploy && node src/index.js` on startup — migrations run automatically
+- Persistent volume `pgdata` for the database
 
-### 1. UI Button
+| Service | URL |
+|---|---|
+| Client | http://localhost:5173 |
+| GraphQL API | http://localhost:4000/graphql |
+| Third-party API | http://localhost:4000/api/booking |
+| PostgreSQL | localhost:5432 |
 
-Open the Cinema page and click **"Run 100-User Simulation"**. Check **"Route via third-party API"** to test the third-party booking path.
+## Concurrency Correctness
 
-### 2. GraphQL Mutation
+### How double-booking is prevented
+
+Each reservation executes inside a Prisma interactive transaction:
+
+```js
+await prisma.$transaction(async (tx) => {
+  // Atomically claim seats — only AVAILABLE rows are updated
+  const updated = await tx.seat.updateMany({
+    where: { id: { in: seatIds }, showId, status: 'AVAILABLE' },
+    data: { status: 'RESERVED', version: { increment: 1 } },
+  });
+  if (updated.count !== seatIds.length) {
+    throw new Error('Seat(s) already reserved');
+  }
+  // Create reservation + seat assignments
+  await tx.reservation.create({ ... });
+}, { maxWait: 10000, timeout: 15000 });
+```
+
+`updateMany` with a `where` clause on `status: 'AVAILABLE'` is **atomic** — PostgreSQL row-level locking ensures only one concurrent transaction can claim a given seat. Subsequent transactions see 0 updated rows and fail.
+
+> **✅ Guarantee:** The system guarantees no double-booking even under 100+ concurrent users racing for the same seat. Verified by automated tests (`concurrency.test.js`) and the built-in simulation.
+
+### Multi-instance correctness
+
+The system is correct across **multiple server instances** because:
+
+1. **Atomic database operations** — Seat claiming via `updateMany` + `WHERE status = 'AVAILABLE'` is serialized by PostgreSQL's MVCC, regardless of which instance executes it
+2. **Shared database** — All instances connect to the same PostgreSQL; row-level locking is enforced at the database level
+3. **No in-memory state** — All seat state lives in the database; the server is stateless with respect to reservations
+4. **Real-time updates** — Each instance publishes seat changes via PubSub; for true multi-instance the in-memory PubSub should be swapped for Redis (see Trade-offs)
+
+### Reservation Expiration
+
+- **Location**: `server/src/services/reservationService.js` (core), `server/src/services/expirationService.js` (background)
+- Reservations get `expiresAt = now + 5min` (configurable via `RESERVATION_EXPIRY_MINUTES` env var)
+- A background service runs every 30 seconds: queries expired `CONFIRMED` reservations, releases their seats, marks them `EXPIRED`, and broadcasts seat updates
+- The timer uses `.unref()` so it doesn't prevent process shutdown
+
+```bash
+# Configure expiry duration
+RESERVATION_EXPIRY_MINUTES=10
+```
+
+### Retry Mechanism
+
+- **Location**: `client/src/lib/api/graphql-client.ts`
+- Apollo `RetryLink` with exponential backoff: 300ms initial → 3s max, jitter enabled, max 3 attempts
+- Placed before error/response/auth links so retries are transparent for network/server errors
+- Only affects HTTP operations (queries/mutations), not WebSocket subscriptions
+
+### Optimistic UI Updates
+
+- **Location**: `client/src/pages/cinema/CinemaPage.tsx`, `handleReserve` function
+- Before the mutation fires, the current seat state is **snapshotted**
+- Selected seats are immediately marked `RESERVED` in local state and the selection is cleared
+- If the mutation errors (network failure or business-logic rejection like "seat already taken"), the snapshot is **restored** to rollback the optimistic UI
+
+## Third-Party Booking API
+
+### REST Endpoints
+
+| Method | Path | Description |
+|---|---|---|
+| POST | `/api/booking/reserve` | Reserve seats with API key |
+| GET | `/api/booking/seats/:showId` | List seats for a show |
+
+### Sharing reservation logic
+
+The third-party API does **not** duplicate reservation logic. It calls the same `reservationService.reserveSeats()` function used by the GraphQL mutations:
+
+```
+POST /api/booking/reserve         GraphQL mutation reserveSeats
+         │                                 │
+         └─────────────┬───────────────────┘
+                       ▼
+          reservationService.reserveSeats()
+                       │
+                       ▼
+            Prisma transaction (atomic)
+```
+
+This guarantees identical concurrency guarantees — same locking, same expiry, same real-time seat updates. The only difference is authentication: third-party requests use an API key (`x-api-key` header or `apiKey` body field) instead of a JWT.
+
+```bash
+# Reserve a seat via the REST API
+curl -X POST http://localhost:4000/api/booking/reserve \
+  -H "Content-Type: application/json" \
+  -d '{
+    "showId": "<show-uuid>",
+    "seatIds": ["<seat-uuid>"],
+    "apiKey": "flow-booking-secret-key-2026"
+  }'
+```
+
+## Concurrency Simulation
+
+The system includes a built-in simulation accessible via GraphQL mutation:
 
 ```graphql
 mutation {
@@ -103,230 +235,116 @@ mutation {
     seatsPerRequest: 2
     requestsFromThirdParty: false
   }) {
+    status
+    message
     data {
-      totalRequests
       successful
       failed
-      doubleBookings
       duration
+      doubleBookings
     }
   }
 }
 ```
 
-### 3. REST API
+**Parameters**:
+- `userCount` — number of simulated concurrent users (default 100)
+- `seatsPerRequest` — seats each user tries to reserve (default 2)
+- `requestsFromThirdParty` — if true, uses the REST API instead of GraphQL
 
-```bash
-curl -X POST http://localhost:4000/api/simulation/concurrent-reservations \
-  -H "Content-Type: application/json" \
-  -d '{"userCount": 100, "seatsPerRequest": 2, "useThirdParty": false}'
+**From the UI**: The Cinema page includes a "Run Simulation" button that executes this with the default parameters.
+
+**Verification**: After simulation, the response includes `doubleBookings` count. A correctly working system will always report `0`. You can also verify by counting unique `RESERVED` seats:
+
+```sql
+SELECT COUNT(*) FROM seats WHERE status = 'RESERVED';
 ```
 
-The simulation reports successful/failed reservations and verifies **zero double-bookings**.
-
----
-
-## Running Tests
+**Automated tests**: `server/tests/concurrency.test.js` and `server/tests/reservation.test.js` include concurrency tests that validate no double-booking occurs under load.
 
 ```bash
 cd server
-npm test
+npm run test:win
 ```
 
-Test coverage includes:
-- Basic single/multi-seat reservations
-- Double-booking prevention under concurrency (same seat race, overlapping seats)
-- Third-party booking API (valid/invalid keys, concurrency with frontend)
-- Reservation cancellation (own vs. others)
-- Reservation expiration (manual expire and release)
+## Assumptions
 
----
+1. **PostgreSQL** is the only supported database — the locking mechanism (`updateMany` with `WHERE`) and transaction isolation rely on PostgreSQL semantics
+2. **Single-region deployment** — No cross-region replication or conflict resolution is implemented
+3. **In-memory PubSub** — Real-time seat updates work across clients connected to the same server instance; multi-instance requires a shared PubSub (Redis)
+4. **JWT-based auth** — The third-party API authenticates via a shared API key, not OAuth or mTLS
+5. **5-minute default expiry** — Configurable, but the expiration service only runs every 30 seconds so the effective expiration window is up to 30s past the configured duration
 
-## API Reference
+## Architectural Decisions & Trade-offs
 
-### GraphQL Endpoint: `/graphql`
+| Decision | Rationale | Trade-off |
+|---|---|---|
+| `updateMany` + `WHERE status='AVAILABLE'` vs. `FOR UPDATE` | Simpler, avoids explicit row locks and deadlocks | Slightly less explicit about locking intent |
+| Interactive Prisma transactions vs. raw SQL | Prisma handles connection pooling, retry logic | Added complexity with transaction timeout configuration |
+| GraphQL + REST for third-party | REST is simpler for external integrators; GraphQL for the SPA | Two API surfaces to maintain |
+| In-memory PubSub vs. Redis | Zero infrastructure for single-instance deploys | Does not scale to multiple instances |
+| Vite build without `tsc -b` in Docker | Faster Docker builds, type checking done in CI | Type errors only caught in CI, not during Docker build |
+| `npm ci` vs. `npm install` in Docker | Deterministic builds from lockfile | Requires lockfile to be in sync |
 
-| Operation | Description | Auth Required |
-|-----------|-------------|---------------|
-| `shows` | List all shows | No |
-| `show(id)` | Single show with seats | No |
-| `seats(showId)` | Seat availability for a show | No |
-| `myReservations` | Current user's reservations | Yes |
-| `reserveSeats(showId, seatIds)` | Reserve seats | Yes |
-| `cancelReservation(id)` | Cancel own reservation | Yes |
-| `thirdPartyReserveSeats(showId, seatIds, apiKey)` | Third-party booking | API Key |
-| `runConcurrencySimulation(input)` | Stress test | No |
-| `resetShow(showId)` | Reset all seats | No |
-| **Subscription** | | |
-| `seatUpdates(showId)` | Real-time seat changes | No |
+## Multi-instance PubSub (Redis)
 
-### REST Endpoint: `/api/booking/reserve`
+The current PubSub implementation is in-memory (`server/src/graphql/pubsub/index.js`). For multi-instance deployments, swap it for Redis:
 
-```bash
-curl -X POST http://localhost:4000/api/booking/reserve \
-  -H "Content-Type: application/json" \
-  -d '{"showId": "...", "seatIds": ["..."], "apiKey": "flow-booking-secret-key-2026"}'
+```js
+import { RedisPubSub } from 'graphql-redis-subscriptions';
+const pubsub = new RedisPubSub({
+  connection: { host: 'redis', port: 6379 },
+});
 ```
 
----
+This ensures seat updates published by any server instance are broadcast to all connected clients, regardless of which instance they're connected to. The reservation logic itself is already correct across instances (see Multi-instance correctness above).
 
-## Architectural Decisions
-
-### Concurrency Handling — `SELECT ... FOR UPDATE`
-
-The core concurrency guarantee is implemented using **PostgreSQL row-level locking** inside a Prisma transaction:
+## Test Suite
 
 ```
-1. BEGIN TRANSACTION
-2. SELECT ... FROM seats WHERE id IN (...) FOR UPDATE
-   → Locks the seat rows. Other transactions attempting
-     to lock the same rows will wait.
-3. Check all seats are AVAILABLE
-4. Create Reservation + SeatReservation records
-5. UPDATE seats SET status = 'RESERVED'
-6. COMMIT
+cd server
+npm run test:win
+
+23 tests — 4 suites
+├── setup.test.js         — Express server health
+├── graphql.test.js       — Apollo hello query
+├── concurrency.test.js   — Race conditions, double-booking
+└── reservation.test.js   — CRUD, expiry, third-party, concurrent access
 ```
 
-This guarantees that even when 100 users attempt to reserve the same seat simultaneously, exactly one succeeds. The locking happens at the **database level**, so it works correctly across all server instances behind a load balancer.
-
-### Shared Booking Logic
-
-Both the frontend-facing API (`reserveSeats` mutation) and the third-party API (`thirdPartyReserveSeats` mutation, `POST /api/booking/reserve`) call the **same underlying function**: `reservationService.reserveSeats()`. The only difference is authentication — frontend uses JWT, third-party uses an API key. All business rules, concurrency protections, and real-time pub/sub broadcasts go through identical code paths.
-
-### Real-Time Updates
-
-- **WebSocket transport** via `graphql-ws` on Apollo Server
-- After every reservation/cancellation/expiration, the server publishes a `SEAT_UPDATES` event
-- All connected clients receive updated seat state via the `seatUpdates` subscription
-- Client replaces seat state atomically on each event — no polling, no HTTP refetch
-
-### Reservation Expiration
-
-Reservations auto-expire after 5 minutes (configurable via `RESERVATION_EXPIRY_MINUTES`). A background service runs every 30 seconds, finds `CONFIRMED` reservations past their `expiresAt`, releases seats, and broadcasts updates via pubsub.
-
-### Optimistic UI
-
-When a user clicks "Reserve", the client immediately marks selected seats as `RESERVED` in the local state before the server responds. On error, the previous state is restored. The subscription eventually confirms the authoritative server state.
-
-### Retry Mechanism
-
-Apollo Client's `RetryLink` with exponential backoff (300ms initial, 3s max, jitter, max 3 attempts) transparently retries mutations on network or server errors. Business-logic errors (e.g., seat already taken) are not retried.
-
----
-
-## Trade-Offs
-
-| Decision | Trade-Off |
-|----------|-----------|
-| **`SELECT ... FOR UPDATE`** over optimistic locking | Row locks serialize concurrent access to the same seats, which can slightly reduce throughput under extreme contention. However, it's simpler to reason about and guarantees correctness. |
-| **In-memory PubSub** (EventEmitter) | Works perfectly for single-instance. For multi-instance, replace with Redis Pub/Sub (see below). |
-| **Local React state** for seats (not Apollo cache) | Subscription updates replace the entire seat array atomically, avoiding stale cache issues. Trade-off is no automatic cache persistence. |
-| **`graphql-ws`** over raw WebSockets | Leverages Apollo's subscription infrastructure. Tightly couples us to the GraphQL ecosystem but eliminates manual message handling. |
-| **Simple interval-based expiration** over scheduled jobs | No external dependency (no Redis TTL, no cron). Acceptable for a demo; a production system might use a job queue. |
-| **No sticky sessions required** for auth | JWT is stateless. WebSocket connections need to reconnect on instance failover, but the `graphql-ws` client handles this with infinite retries. |
-
----
-
-## Horizontal Scalability (Multi-Instance)
-
-### What Works Across Instances
-
-1. **Database-level locking** — `SELECT ... FOR UPDATE` is managed by PostgreSQL. Instance A and Instance B both lock the same rows through the same database. Correctness is guaranteed regardless of how many server instances are behind the load balancer.
-
-2. **Stateless REST/GraphQL APIs** — JWT authentication is stateless. Any instance can handle any request.
-
-3. **Seeding** — Runs on startup but uses `findFirst` to check if data already exists, so only one instance actually seeds.
-
-### What Needs Redis for Multi-Instance
-
-The in-memory `EventEmitter`-based PubSub (`Apollo5PubSub` in `src/graphql/pubsub/index.js`) is the **only component that breaks across instances**. When server A publishes a `SEAT_UPDATES` event, only clients connected to server A receive it. Clients on server B won't see the update.
-
-**Fix:** Replace `EventEmitter` with Redis Pub/Sub:
-
-```javascript
-import Redis from 'ioredis';
-
-const publisher = new Redis();
-const subscriber = new Redis();
-
-publish(trigger, payload) {
-  publisher.publish(trigger, JSON.stringify(payload));
-}
-
-asyncIterator(triggers) {
-  subscriber.subscribe(...triggers);
-  subscriber.on('message', (channel, message) => {
-    pushQueue.push(JSON.parse(message));
-  });
-  // ... yield from pullQueue
-}
-```
-
-With this change, a reservation on any instance publishes to Redis, which fans out to all subscribed instances, which then push the update to their local WebSocket clients. The `FOR UPDATE` locking continues to work at the database level without any changes.
-
----
-
-## Third-Party Booking API
-
-### Endpoints
-
-- **REST:** `POST /api/booking/reserve` — accepts `{ showId, seatIds, apiKey }`
-- **GraphQL:** `thirdPartyReserveSeats(showId, seatIds, apiKey)` — mutation
-
-### Authentication
-
-API key passed in the request body, compared against `THIRD_PARTY_API_KEY` env var.
-
-### Shared Logic
-
-Both APIs call `reservationService.reserveSeats()`, the same function used by the frontend. This ensures:
-- Same `SELECT ... FOR UPDATE` row-level locking
-- Same business validation (seat availability checks)
-- Same real-time pub/sub broadcast
-- Same transactional guarantees
-
-The only difference is the authentication mechanism and the user identity stored on the reservation (frontend uses the authenticated user; third-party reserves under the `SYSADMIN` account).
-
----
+> **📋 Requirements:** Tests require a running PostgreSQL with seeded data. Start PostgreSQL first (`docker compose up -d postgres`), then run migrations and seeding before testing. The full Docker setup (`docker compose up --build`) handles this automatically.
 
 ## Project Structure
 
 ```
 flow/
 ├── server/
+│   ├── prisma/
+│   │   ├── schema/           # Prisma models
+│   │   └── migrations/       # Database migrations
 │   ├── src/
-│   │   ├── index.js                    # Entry point (HTTP + WS + Apollo)
 │   │   ├── services/
 │   │   │   ├── reservationService.js   # Core booking logic
 │   │   │   └── expirationService.js    # Background expiry checker
 │   │   ├── graphql/
-│   │   │   ├── server.js               # Apollo Server setup
-│   │   │   ├── schema/                 # GraphQL type definitions
-│   │   │   ├── resolvers/              # Resolver implementations
-│   │   │   └── pubsub/                 # Event pub/sub (EventEmitter)
+│   │   │   ├── resolvers/              # Query/mutation/subscription resolvers
+│   │   │   └── pubsub/                 # PubSub (in-memory)
 │   │   ├── express/
-│   │   │   ├── server.js               # Express app setup
-│   │   │   ├── routes/                 # REST routes
-│   │   │   ├── controllers/            # Request handlers
-│   │   │   └── middleware/             # Auth, error, rate-limit
-│   │   └── lib/
-│   │       └── prisma.js              # Prisma client singleton
-│   ├── prisma/
-│   │   ├── schema.prisma              # Root schema (delegates to schema/)
-│   │   └── schema/
-│   │       ├── cinema.prisma          # Show, Seat, Reservation models
-│   │       └── auth.prisma            # User model
-│   └── tests/
-│       ├── concurrency.test.js        # Basic concurrency tests
-│       └── reservation.test.js        # Comprehensive tests
+│   │   │   └── routes/
+│   │   │       └── bookingRoutes.js    # Third-party REST API
+│   │   └── index.js
+│   ├── tests/
+│   │   ├── reservation.test.js
+│   │   └── concurrency.test.js
+│   ├── Dockerfile
+│   └── package.json
 ├── client/
 │   ├── src/
-│   │   ├── pages/cinema/CinemaPage.tsx # Main seat reservation page
-│   │   ├── components/seat.tsx         # Individual seat component
-│   │   ├── components/seat-grid.tsx    # Seat grid layout
-│   │   ├── graphql/                    # Queries, mutations, subscriptions
-│   │   └── lib/api/graphql-client.ts  # Apollo Client with WS + retry
-│   └── Dockerfile
+│   │   ├── pages/cinema/CinemaPage.tsx  # UI with optimistic updates
+│   │   └── lib/api/graphql-client.ts    # Apollo client with RetryLink
+│   ├── Dockerfile
+│   ├── nginx.conf
+│   └── package.json
 ├── docker-compose.yml
 └── README.md
 ```
